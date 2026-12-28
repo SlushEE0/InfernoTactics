@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>InfernoTactics — Local Wildfire World</title>
+  <style>
+    body { font: 17px/1.6 system-ui, sans-serif; max-width: 800px; margin: 4rem auto; padding: 0 1.5rem; color: #243142; background: #f7f8fa; }
+    main { background: white; padding: 2rem; border-radius: 12px; }
+    pre { overflow-x: auto; padding: 1rem; background: #eef1f4; }
+    .warning { border-left: 4px solid #b45309; padding-left: 1rem; }
+    a { color: #1556a3; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Local Wildfire World viewer</h1>
+  <p>This static page does not run or connect to a simulation. The former disconnected globe demonstration has been retired. Use the local viewer to inspect the real persistent World, fire footprint, resources, routes, and events.</p>
+  <p class="warning"><strong>Experimental research only.</strong> Synthetic inputs and suppression effects are not validated operational predictions. Do not use this tool for emergency dispatch.</p>
+  <h2>Start the viewer</h2>
+  <p>From the <code>infernotactics</code> repository directory, with the project's Python environment and viewer dependencies installed, run:</p>
+  <pre><code>streamlit run src/viz/world_app.py</code></pre>
+  <p>Then <a href="http://localhost:8501" rel="noreferrer">open the local World viewer</a>. If Streamlit chooses a different port, use the local URL printed in your terminal.</p>
+  <ol>
+    <li>Choose synthetic illustrative inputs or a local validated scenario directory, then load/reset the World.</li>
+    <li>Enter longitude and latitude and explicitly submit an ignition.</li>
+    <li>Select a unit, operation, and projected target in the scenario CRS.</li>
+    <li>Use Step or Run to horizon to advance time. Ordinary page reruns never advance the simulation.</li>
+  </ol>
+  <p>The viewer displays input provenance and experimental validity labels. It requires no globe-service credential, remote simulation endpoint, or background polling from this page.</p>
+</main>
+</body>
+</html>
