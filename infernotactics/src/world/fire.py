@@ -13,11 +13,13 @@ arrival history. Observation calls never integrate or draw random numbers.
 """
 from __future__ import annotations
 
+from copy import deepcopy
 import math
 from numbers import Integral, Real
 
 import numpy as np
 from pyproj import Transformer
+from scipy import ndimage
 from pyretechnics import eulerian_level_set as els
 from pyretechnics import fuel_models
 from pyretechnics.space_time_cube import SpaceTimeCube
@@ -104,25 +106,30 @@ class FireEngine:
         self._spot_config = self._spotting_config()
         self._suppression = self._suppression_config()
         self._breached_line = np.zeros(self._valid.shape, dtype=bool)
-        # Only the outer fire-domain boundary censors area; interior nodata
-        # remains an explicit nonburnable coverage mask, not a domain exit.
-        self._coverage_edge = np.zeros(self._valid.shape, dtype=bool)
-        self._coverage_edge[0, :] = self._valid[0, :]
-        self._coverage_edge[-1, :] = self._valid[-1, :]
-        self._coverage_edge[:, 0] = self._valid[:, 0]
-        self._coverage_edge[:, -1] = self._valid[:, -1]
+        # Only nodata connected to the outer raster ring censors area; an
+        # isolated interior hole remains nonburnable coverage, not a domain exit.
+        # The non-symmetric structure is four-neighbor connectivity.
+        four_neighbor = ndimage.generate_binary_structure(self._valid.ndim, 1)
+        exterior = np.zeros_like(self._valid)
+        exterior[0, :] = ~self._valid[0, :]
+        exterior[-1, :] = ~self._valid[-1, :]
+        exterior[:, 0] = ~self._valid[:, 0]
+        exterior[:, -1] = ~self._valid[:, -1]
+        exterior = ndimage.binary_propagation(exterior, structure=four_neighbor, mask=~self._valid)
+        border = np.zeros_like(self._valid)
+        border[0, :] = border[-1, :] = True
+        border[:, 0] = border[:, -1] = True
+        self._coverage_edge = ((self._valid & border) |
+                               (self._valid & ndimage.binary_dilation(exterior, structure=four_neighbor)))
 
     def _cube(self, array: np.ndarray) -> SpaceTimeCube:
         # Copy once into contiguous float32; upstream retains the supplied buffer.
         return SpaceTimeCube(self._shape, np.ascontiguousarray(np.flip(array, axis=-2), dtype=np.float32))
 
-    def _build_cubes(self) -> dict:
+    def _build_weather_cubes(self, weather: dict[str, np.ndarray]) -> dict:
+        """Mask/convert weather arrays into upstream cubes for init and forks."""
         cubes = {}
-        for name in ("slope", "aspect", "canopy_cover", "canopy_height",
-                     "canopy_base_height", "canopy_bulk_density"):
-            cubes[name] = self._cube(np.where(self._valid, self.scenario.landscape[name], 0))
-        cubes["fuel_model"] = self._cube(self._fuel)
-        for name, array in self.scenario.weather.items():
+        for name, array in weather.items():
             if array.shape[1:] == self._valid.shape:
                 array = np.where(self._valid[None, :, :], array, 0)
             if name == "wind_speed_m_s":
@@ -138,6 +145,15 @@ class FireEngine:
                         "fuel_moisture_dead_100hr", "fuel_moisture_live_herbaceous",
                         "fuel_moisture_live_woody", "foliar_moisture"}:
                 cubes[name] = self._cube(array)
+        return cubes
+
+    def _build_cubes(self) -> dict:
+        cubes = {}
+        for name in ("slope", "aspect", "canopy_cover", "canopy_height",
+                     "canopy_base_height", "canopy_bulk_density"):
+            cubes[name] = self._cube(np.where(self._valid, self.scenario.landscape[name], 0))
+        cubes["fuel_model"] = self._cube(self._fuel)
+        cubes.update(self._build_weather_cubes(self.scenario.weather))
         return cubes
 
     def _spotting_config(self) -> dict | None:
@@ -302,6 +318,42 @@ class FireEngine:
                     "cells": np.argwhere(reached).tolist(),
                 }))
         return sorted(events, key=event_sort_key)
+
+    def _fork_for_forecast(self, scenario: Scenario, weather_cubes: dict) -> "FireEngine":
+        """Isolated forecast branch sharing read-only inputs with the live engine.
+
+        The supplied private ``scenario`` and ``weather_cubes`` are treated as
+        read-only for the synchronous branch. Mutable simulation state (padded
+        phi/phi_star, clock, arrivals, behavior grids, spot queue, activation set
+        and breached-line mask) is copied so the live engine is never mutated.
+        """
+        fork = object.__new__(FireEngine)
+        fork.scenario = scenario
+        fork.seed = self.seed
+        fork.time_s = self.time_s
+        fork.domain_exited = self.domain_exited
+        fork.area_censored = self.area_censored
+        fork._events = deepcopy(self._events)
+        fork._activated = set(self._activated)
+        fork._spot_ignitions = {float(t): set(cells)
+                                for t, cells in self._spot_ignitions.items()}
+        # Shared, read-only inputs.
+        fork._valid = self._valid
+        fork._shape = self._shape
+        fork._resolution = self._resolution
+        fork._burnable = self._burnable
+        fork._fuel = self._fuel
+        fork._transformer = self._transformer
+        fork._spot_config = self._spot_config
+        fork._suppression = self._suppression
+        fork._coverage_edge = self._coverage_edge
+        # Merge static landscape/fuel cubes with supplied weather cubes.
+        fork._cubes = {name: cube for name, cube in self._cubes.items()
+                       if name not in weather_cubes}
+        fork._cubes.update(weather_cubes)
+        fork._state = self._state.copy()
+        fork._breached_line = self._breached_line.copy()
+        return fork
 
     def snapshot(self) -> dict[str, np.ndarray]:
         matrices = self._state.get_full_matrices()

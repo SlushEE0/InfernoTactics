@@ -9,8 +9,9 @@ from torch import nn
 from src.world.contracts import Action
 from src.world.learning import (
     ActorCritic, FEATURE_NAMES, HYPERPARAMETERS, candidate_features,
-    checkpoint_metadata, compute_gae, load_policy, scenario_hashes, train,
+    checkpoint_metadata, compute_gae, load_policy, train,
 )
+from src.world.scenario import scenario_hashes
 from src.world.synthetic import make_synthetic
 from src.world.world import World
 

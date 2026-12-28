@@ -3,10 +3,10 @@
 INPUTS.json (paths relative to the manifest) has schema_version=1, name,
 mode (``hindcast`` or explicitly ``synthetic``), start_utc, duration_s,
 bbox_wgs84=[west,south,east,north], buffer_m, sources, landscape, weather,
-roads, resources and optional seed/provenance. Hindcasts use the fixed Palisades
-bbox (-118.605,34.030,-118.440,34.150) and 3000 m buffer; synthetic fixtures may
-use smaller domains. All outputs use a densified, outward-snapped EPSG:5070
-30 m envelope, with a separate cell-centre core_mask.
+roads, resources and optional seed/provenance. Hindcasts require a 3000 m
+buffer and a bbox inside the CONUS envelope [-125,24,-66,50]; synthetic
+fixtures may use smaller domains and buffers. All outputs use a densified,
+outward-snapped EPSG:5070 30 m envelope, with a separate cell-centre core_mask.
 
 Each sources[id] contains path, sha256, provider, version, license,
 retrieved_utc, crs (original CRS, or 'none' for scalar tables), units,
@@ -83,6 +83,48 @@ _SOURCE_REQUIRED = {
     'path', 'sha256', 'provider', 'version', 'license', 'retrieved_utc',
     'crs', 'units', 'valid_from_utc', 'valid_until_utc',
 }
+_PURPOSE_SPREAD_ONLY = 'spread_only'
+
+
+def _purpose(manifest):
+    """Return the explicitly requested build purpose, rejecting unknown claims."""
+    if 'purpose' not in manifest:
+        return None
+    purpose = manifest['purpose']
+    if purpose != _PURPOSE_SPREAD_ONLY:
+        raise ValueError(f'unknown build purpose: {purpose!r}')
+    return purpose
+
+
+def _validate_spread_only_inputs(manifest):
+    """Require the deliberately neutral operations/asset/road contract."""
+    if manifest.get('resources') != []:
+        raise ValueError('spread_only requires resources: []')
+    if 'roads' not in manifest or manifest['roads'] is not None:
+        raise ValueError('spread_only requires roads: null')
+    landscape = manifest.get('landscape')
+    if not isinstance(landscape, dict) or 'asset_value' in landscape:
+        raise ValueError('spread_only must not declare landscape.asset_value')
+    provenance = manifest.get('provenance', {})
+    if not isinstance(provenance, dict):
+        raise ValueError('provenance must be an object')
+    if 'suppression' in provenance:
+        raise ValueError('spread_only must not declare provenance.suppression')
+    if provenance.get('purpose', _PURPOSE_SPREAD_ONLY) != _PURPOSE_SPREAD_ONLY:
+        raise ValueError('provenance.purpose disagrees with the builder')
+    if provenance.get('asset_exposure_status', 'not_modeled') != 'not_modeled':
+        raise ValueError('provenance.asset_exposure_status disagrees with the builder')
+
+
+def _validate_reserved_provenance(manifest):
+    """Reject reserved claims that would contradict a regular build."""
+    provenance = manifest.get('provenance', {})
+    if not isinstance(provenance, dict):
+        raise ValueError('provenance must be an object')
+    if provenance.get('purpose') == _PURPOSE_SPREAD_ONLY:
+        raise ValueError('provenance.purpose requires top-level purpose: spread_only')
+    if provenance.get('asset_exposure_status') == 'not_modeled':
+        raise ValueError('regular builds cannot claim asset exposure not modeled')
 
 
 def _finite(value, label):
@@ -91,12 +133,17 @@ def _finite(value, label):
     return float(value)
 
 
-def _grid(bbox, buffer_m):
+def _bbox(bbox):
     if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
         raise ValueError('bbox_wgs84 must be [west,south,east,north]')
     west, south, east, north = [_finite(v, 'bbox_wgs84') for v in bbox]
     if not (-180 <= west < east <= 180 and -90 < south < north < 90):
         raise ValueError('invalid bbox_wgs84')
+    return west, south, east, north
+
+
+def _grid(bbox, buffer_m):
+    west, south, east, north = _bbox(bbox)
     # Densify every geographic edge before projection; corner-only envelopes
     # lose the curved boundary of long parallels in Albers equal area.
     t = np.linspace(0, 1, 257)
@@ -193,10 +240,11 @@ class _Inputs:
                 index = ref['time_index']
                 if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(data):
                     raise ValueError('invalid NPZ time_index')
-                # Acquisition time coordinates must agree with declared intervals.
                 times = self.arrays[key].get('time_utc')
-                if times is not None and _utc(str(times[index]), 'NPZ time_utc') != begin:
-                    raise ValueError('NPZ time_utc disagrees with weather interval')
+                if times is not None:
+                    assigned = _utc(str(times[index]), 'NPZ time_utc')
+                    if assigned != begin:
+                        raise ValueError('NPZ time_utc disagrees with weather interval')
                 data = data[index]
             if data.dtype.kind not in 'biuf':
                 raise ValueError('input arrays must be numeric and non-executable')
@@ -332,14 +380,31 @@ def build(inputs_path: Path, out: Path) -> Scenario:
     if buffer_m < 0:
         raise ValueError('buffer_m cannot be negative')
     hindcast = manifest['mode'] == 'hindcast'
-    if hindcast and (bbox != list(PALISADES_BBOX) or buffer_m != 3000):
-        raise ValueError('hindcast requires the Palisades bbox and 3000 m landscape buffer')
+    purpose = _purpose(manifest)
+    spread_only = purpose == _PURPOSE_SPREAD_ONLY
+    if spread_only:
+        _validate_spread_only_inputs(manifest)
+    else:
+        _validate_reserved_provenance(manifest)
+    if hindcast and buffer_m != 3000:
+        raise ValueError('hindcast requires a 3000 m landscape buffer')
+    west, south, east, north = _bbox(bbox)
+    if hindcast and not (-125 <= west < east <= -66 and 24 <= south < north <= 50):
+        raise ValueError('hindcast bbox_wgs84 must lie inside the CONUS research envelope')
     transform, shape, core, bounds = _grid(bbox, buffer_m)
     inputs = _Inputs(manifest, inputs_path.parent, start)
     valid = np.ones(shape, dtype=bool)
     landscape = {}
+    landscape_spec = manifest.get('landscape', {})
+    if not isinstance(landscape_spec, dict):
+        raise ValueError('landscape must be an object')
     for field in LANDSCAPE_FIELDS:
-        ref = manifest.get('landscape', {}).get(field)
+        ref = landscape_spec.get(field)
+        if spread_only and field == 'asset_value':
+            # Neutral engine input only: it is not measured exposure and must
+            # not affect terrain/weather validity.
+            landscape[field] = np.zeros(shape, dtype=np.float64)
+            continue
         if ref is None:
             raise ValueError(f'missing landscape field {field}')
         landscape[field], field_valid = _field(inputs, ref, field, start, start, transform, shape)
@@ -390,7 +455,8 @@ def build(inputs_path: Path, out: Path) -> Scenario:
     if not np.any(valid & core):
         raise ValueError('no conservatively valid cells remain in the core study area')
     landscape['valid'] = valid
-    roads = _roads(inputs, manifest.get('roads'), bounds, start, hindcast)
+    roads = ({'nodes': [], 'edges': []} if spread_only
+             else _roads(inputs, manifest.get('roads'), bounds, start, hindcast))
     provenance = dict(manifest.get('provenance', {}))
     moisture = provenance.get('moisture')
     if not isinstance(moisture, dict) or moisture.get('method') not in {'nfdrs4', 'explicit_priors'}:
@@ -428,7 +494,7 @@ def build(inputs_path: Path, out: Path) -> Scenario:
         source_hashes={key: source['sha256'] for key, source in inputs.sources.items()},
         inputs_manifest_sha256=hashlib.sha256(raw).hexdigest(),
         weather_intervals=intervals, mode=manifest['mode'],
-        input_fields={'landscape': manifest['landscape'], 'weather': records},
+        input_fields={'landscape': landscape_spec, 'weather': records},
         historical_ready=False,
         historical_readiness_note='Preparation is not historical validation; explicit moisture priors are not spun-up estimates.'
         if moisture['method'] == 'explicit_priors' else 'Preparation alone does not establish historical validation.',
@@ -438,8 +504,11 @@ def build(inputs_path: Path, out: Path) -> Scenario:
                      'nodata': 'all contributing weights valid; terrain requires four neighbours',
                      'slope_units': 'rise/run', 'aspect_units': 'degrees clockwise grid north',
                      'wind_basis': 'EPSG:5070 grid east/north; direction is wind-from',
-                     'roads': manifest['roads']},
+                     'roads': manifest.get('roads')},
     )
+    if spread_only:
+        provenance['purpose'] = _PURPOSE_SPREAD_ONLY
+        provenance['asset_exposure_status'] = 'not_modeled'
     scenario = Scenario(
         name=manifest.get('name'), crs='EPSG:5070', transform=tuple(transform)[:6],
         start_utc=manifest['start_utc'], duration_s=duration, landscape=landscape,

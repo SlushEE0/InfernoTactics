@@ -358,3 +358,28 @@ def test_domain_exit_is_reported_not_mistaken_for_containment():
     result = engine.snapshot()
     assert result["burned"][0].any() or result["burned"][-1].any() or result["burned"][:, 0].any() or result["burned"][:, -1].any()
     assert engine.time_s == 600
+
+
+def test_ignition_in_exterior_connected_nodata_ring_censors_at_domain_exit():
+    scenario = landscape(size=9, cell_m=5.0, duration_s=600, wind_m_s=8.0)
+    scenario.landscape["valid"][:] = False
+    scenario.landscape["valid"][1:-1, 1:-1] = True
+    scenario.validate()
+    engine = FireEngine(scenario, seed=7)
+    row, col = 1, 4
+    engine.ignite(*lonlat(scenario, row, col))
+    events = engine.advance(60, [])
+    assert any(event.kind == "domain_exit" for event in events)
+    assert engine.domain_exited and engine.area_censored
+
+
+def test_isolated_interior_nodata_does_not_censor():
+    scenario = landscape(size=9, cell_m=5.0, duration_s=600, wind_m_s=8.0)
+    scenario.landscape["valid"][4, 4] = False
+    scenario.validate()
+    engine = FireEngine(scenario, seed=7)
+    row, col = 4, 3
+    engine.ignite(*lonlat(scenario, row, col))
+    events = engine.advance(60, [])
+    assert not any(event.kind == "domain_exit" for event in events)
+    assert not engine.domain_exited and not engine.area_censored

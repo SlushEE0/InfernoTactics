@@ -7,9 +7,6 @@ the historical course models and are loaded with tensor-only deserialization.
 """
 from __future__ import annotations
 
-from dataclasses import fields
-import hashlib
-import json
 from numbers import Integral
 from pathlib import Path
 
@@ -20,6 +17,7 @@ from torch.distributions import Categorical
 
 from .contracts import Action, SCHEMA_VERSION, Scenario
 from .fire import ENGINE_VERSION
+from .scenario import scenario_hashes
 from .world import World
 
 CHECKPOINT_SCHEMA_VERSION = 1
@@ -48,35 +46,6 @@ HYPERPARAMETERS = {
 }
 TRAINING_SEED_MIN = 0
 TRAINING_SEED_MAX = 999
-
-
-def _json_value(value):
-    if isinstance(value, np.ndarray):
-        array = np.ascontiguousarray(value)
-        return {"dtype": array.dtype.str, "shape": list(array.shape),
-                "sha256": hashlib.sha256(array.tobytes()).hexdigest()}
-    if isinstance(value, np.generic):
-        return value.item()
-    if isinstance(value, dict):
-        return {key: _json_value(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_value(item) for item in value]
-    return value
-
-
-def _digest(value) -> str:
-    data = json.dumps(_json_value(value), sort_keys=True, allow_nan=False,
-                      separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(data).hexdigest()
-
-
-def scenario_hashes(scenario: Scenario) -> dict:
-    """Hash actual content, including in-memory scenarios without source files."""
-    content = {field.name: getattr(scenario, field.name) for field in fields(scenario)}
-    return {"scenario": _digest(content), "landscape": _digest(scenario.landscape),
-            "weather": _digest(scenario.weather), "roads": _digest(scenario.roads),
-            "resources": _digest(scenario.resources),
-            "source_hashes": _json_value(scenario.provenance.get("source_hashes", {}))}
 
 
 def _seed(seed: int) -> int:

@@ -42,6 +42,28 @@ class World:
             raise ValueError("episode already ended")
         self.fire.ignite(longitude, latitude)
 
+    def _fork_for_forecast(self, scenario: Scenario, weather_cubes: dict) -> "World":
+        """Isolated forecast branch reusing read-only shared inputs.
+
+        The supplied private ``scenario`` and prepared ``weather_cubes`` are
+        treated as read-only for the synchronous branch. Mutable event history,
+        treatments, and resource state are copied so the live World is never
+        mutated by a forecast.
+        """
+        fork = object.__new__(World)
+        fork.scenario = scenario
+        fork.seed = self.seed
+        fork.time_s = self.time_s
+        fork.events = deepcopy(self.events)
+        fork.treatments = list(self.treatments)
+        fork.no_new_growth_s = self.no_new_growth_s
+        fork._domain_exit = self._domain_exit
+        fork.valid_burnable_m2 = self.valid_burnable_m2
+        fork.total_asset_m2 = self.total_asset_m2
+        fork.fire = self.fire._fork_for_forecast(scenario, weather_cubes)
+        fork.resources = self.resources._fork_for_forecast(scenario)
+        return fork
+
     def step(self, actions: list[Action]) -> tuple[dict, float, bool, dict]:
         if self.done:
             raise ValueError("episode already ended")

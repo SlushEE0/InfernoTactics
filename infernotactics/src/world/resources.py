@@ -497,6 +497,21 @@ class ResourceEngine:
                 events.append(Event(float(self.time_s), "resource_time", unit_id, {"resource_time_s": duration}))
         return sorted(events, key=event_sort_key), sorted(treatments, key=lambda treatment: (treatment.time_s, treatment.kind, treatment.x, treatment.y))
 
+    def _fork_for_forecast(self, scenario: Scenario) -> "ResourceEngine":
+        """Isolated forecast branch sharing read-only landscape with live engine.
+
+        Mutable unit state, queues, and serving map are copied so the live
+        engine is never mutated. The supplied private scenario is treated as
+        read-only for the synchronous branch.
+        """
+        fork = object.__new__(ResourceEngine)
+        fork.scenario = scenario
+        fork.time_s = self.time_s
+        fork._units = {uid: copy.deepcopy(unit) for uid, unit in self._units.items()}
+        fork._queues = {base: list(queue) for base, queue in self._queues.items()}
+        fork._serving = dict(self._serving)
+        return fork
+
     def snapshot(self) -> list[dict]:
         return [{key: copy.deepcopy(value) for key, value in unit.items() if not key.startswith("_")}
                 for unit in sorted(self._units.values(), key=lambda unit: unit["id"])]

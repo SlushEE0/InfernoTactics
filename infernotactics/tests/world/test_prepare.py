@@ -17,13 +17,15 @@ from src.world.prepare import (
 from src.world.scenario import load_scenario
 
 
-def make_inputs(directory: Path, *, full_domain=False, hours=2) -> Path:
+def make_inputs(directory: Path, *, full_domain=False, hours=2,
+                spread_only=False, assigned_offset_s=0) -> Path:
     """Write a usable, explicitly synthetic INPUTS.json for CLI/build smoke runs.
 
     full_domain=True exercises the exact Palisades bbox, 3 km landscape buffer,
-    and declared road coverage extending a further 20 km. No measured incident
-    inputs or scientific readiness are implied. The fixture intentionally has
-    no resources; callers exercising operations must provide their own units.
+    and declared road coverage extending a further 20 km. spread_only=True
+    removes the operation/road/asset inputs and supplies neutral engine values.
+    assigned_offset_s creates an assigned weather archive whose time_utc is
+    offset from its preserved native_time_utc coordinate.
     """
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
@@ -53,16 +55,21 @@ def make_inputs(directory: Path, *, full_domain=False, hours=2) -> Path:
         for index, field in enumerate(LANDSCAPE_FIELDS, 1):
             raster.write(values[field].astype(np.float64), index)
     from datetime import datetime, timedelta, timezone
-    start = datetime(2025, 1, 7, 18, tzinfo=timezone.utc)
+    native_start = datetime(2025, 1, 7, 18, tzinfo=timezone.utc)
+    start = native_start + timedelta(seconds=assigned_offset_s)
     iso = lambda dt: dt.isoformat().replace('+00:00', 'Z')
+    native_times = [iso(native_start+timedelta(hours=i)) for i in range(hours)]
     times = [iso(start+timedelta(hours=i)) for i in range(hours)]
     end = iso(start+timedelta(hours=hours))
     weather_path = directory / 'weather.npz'
-    np.savez_compressed(weather_path,
+    weather_data = dict(
         u_wind=np.stack([np.full(source_shape, 2.+i) for i in range(hours)]),
         v_wind=np.stack([np.full(source_shape, -4.) for _ in range(hours)]),
         temperature_k=np.stack([np.full(source_shape, 293.15+i) for i in range(hours)]),
         time_utc=np.asarray(times))
+    if assigned_offset_s:
+        weather_data['native_time_utc'] = np.asarray(native_times)
+    np.savez_compressed(weather_path, **weather_data)
     moisture_path = directory / 'moisture.json'
     moisture_path.write_text(json.dumps({field: .1 if 'dead' in field else .8
                                          for field in WEATHER_KEYS[3:]}))
@@ -78,14 +85,17 @@ def make_inputs(directory: Path, *, full_domain=False, hours=2) -> Path:
 
     sources = {'land': metadata(raster_path, 'mixed'),
                'wx': metadata(weather_path, {'u_wind': 'm/s', 'v_wind': 'm/s', 'temperature_k': 'K'}),
-               'moisture': metadata(moisture_path, 'fraction', 'none'),
-               'roads': metadata(roads_path, 'm')}
+               'moisture': metadata(moisture_path, 'fraction', 'none')}
+    if not spread_only:
+        sources['roads'] = metadata(roads_path, 'm')
     # Multiple original units are explicit per source variable/band, not hidden.
     sources['land']['units'] = {str(i): units[field] for i, field in enumerate(LANDSCAPE_FIELDS, 1)}
     sources['wx'].update(transform=list(source_transform)[:6], vector_basis='earth_east_north')
     landscape = {field: {'source': 'land', 'band': i, 'units': units[field],
                          'scale': scales[field], 'offset': 0}
                  for i, field in enumerate(LANDSCAPE_FIELDS, 1)}
+    if spread_only:
+        landscape.pop('asset_value')
     weather = []
     for i, time in enumerate(times):
         record = {'start_utc': time, 'end_utc': iso(start+timedelta(hours=i+1))}
@@ -102,13 +112,16 @@ def make_inputs(directory: Path, *, full_domain=False, hours=2) -> Path:
                 'mode': 'synthetic', 'start_utc': times[0], 'duration_s': hours*3600,
                 'bbox_wgs84': bbox, 'buffer_m': buffer_m,
                 'sources': sources, 'landscape': landscape, 'weather': weather,
-                'roads': {'source': 'roads', 'crs': 'EPSG:5070', 'buffer_m': 20000,
-                          'as_of_utc': '2025-01-01T00:00:00Z',
-                          'coverage_bounds': [xmin-20000, ymin-20000, xmax+20000, ymax+20000]},
+                'roads': ({'source': 'roads', 'crs': 'EPSG:5070', 'buffer_m': 20000,
+                           'as_of_utc': '2025-01-01T00:00:00Z',
+                           'coverage_bounds': [xmin-20000, ymin-20000, xmax+20000, ymax+20000]}
+                          if not spread_only else None),
                 'resources': [], 'seed': 4,
                 'provenance': {'moisture': {'method': 'explicit_priors',
                     'intervals': [{'start_utc': times[0], 'end_utc': end}],
                     'rationale': 'Synthetic regression fixture only, not measured moisture.'}}}
+    if spread_only:
+        manifest['purpose'] = 'spread_only'
     manifest['provenance']['moisture']['uncertainty_manifest'] = {
         'moisture_priors': {field: {'distribution': 'uniform',
             'low': .05 if 'dead' in field else .5,
@@ -192,7 +205,7 @@ def test_bad_checksum_fails_before_output(tmp_path):
     (lambda m: m['roads'].update(buffer_m=1000), '20000'),
     (lambda m: m['roads'].update(coverage_bounds=[0, 0, 1, 1]), '20 km'),
     (lambda m: m['provenance'].pop('moisture'), 'moisture'),
-    (lambda m: m.update(mode='hindcast'), 'Palisades'),
+    (lambda m: m.update(mode='hindcast'), '3000 m landscape buffer'),
 ])
 def test_invalid_manifest_rejected(tmp_path, mutation, match):
     path = make_inputs(tmp_path / 'inputs')
@@ -288,17 +301,14 @@ def test_explicit_prior_ranges_are_required_and_values_stay_within_them(tmp_path
         build(path, tmp_path / 'scenario')
 
 
-def test_hindcast_priors_require_wind_uncertainty(tmp_path, monkeypatch):
-    # Override only the study geometry constant for this gate's small fixture;
-    # production hindcasts still require the actual fixed Palisades domain.
-    import src.world.prepare as prepare
+def test_hindcast_priors_require_wind_uncertainty(tmp_path):
+    # A non-Palisades hindcast bbox inside the CONUS envelope exercises the
+    # real hindcast validation/coverage path without allocating the full domain.
     path = make_inputs(tmp_path / 'inputs')
     manifest = json.loads(path.read_text())
-    monkeypatch.setattr(prepare, 'PALISADES_BBOX', tuple(manifest['bbox_wgs84']))
+    hindcast_bbox = manifest['bbox_wgs84']
     _change(path, lambda m: m.update(mode='hindcast', buffer_m=3000))
-    # Rebuild the small fixture with expanded geometry/coverage sources without
-    # allocating a full historical-domain test merely to exercise the gate.
-    _, _, _, bounds = _grid(manifest['bbox_wgs84'], 3000)
+    _, _, _, bounds = _grid(hindcast_bbox, 3000)
     _change(path, lambda m: m['roads'].update(coverage_bounds=[
         bounds[0]-20000, bounds[1]-20000, bounds[2]+20000, bounds[3]+20000]))
     with pytest.raises(ValueError, match='wind_speed_m_s'):
@@ -314,3 +324,151 @@ def test_hindcast_priors_require_wind_uncertainty(tmp_path, monkeypatch):
     assert scenario.provenance['historical_ready'] is False
     assert set(scenario.provenance['uncertainty_manifest']['wind_priors']) == {
         'wind_speed_m_s', 'upwind_direction_deg'}
+    assert scenario.provenance['preparation']['bbox_wgs84'] == hindcast_bbox
+
+
+def test_hindcast_bbox_outside_conus_envelope_rejected_before_inputs(tmp_path):
+    path = make_inputs(tmp_path / 'inputs')
+    _change(path, lambda m: m.update(mode='hindcast', buffer_m=3000, bbox_wgs84=[10.0, 10.0, 10.1, 10.1]))
+    with pytest.raises(ValueError, match='CONUS research envelope'):
+        build(path, tmp_path / 'scenario')
+    assert not (tmp_path / 'scenario').exists()
+
+
+
+
+def test_spread_only_build_neutral_inputs_and_provenance(tmp_path):
+    regular_path = make_inputs(tmp_path / 'regular')
+    spread_path = make_inputs(tmp_path / 'spread', spread_only=True)
+    regular = build(regular_path, tmp_path / 'regular-scenario')
+    spread = build(spread_path, tmp_path / 'spread-scenario')
+
+    assert spread.resources == []
+    assert spread.roads == {'nodes': [], 'edges': []}
+    assert spread.provenance['purpose'] == 'spread_only'
+    assert spread.provenance['asset_exposure_status'] == 'not_modeled'
+    assert np.all(spread.landscape['asset_value'] == 0)
+    np.testing.assert_array_equal(spread.landscape['valid'], regular.landscape['valid'])
+    for field in ('elevation', 'fuel_model', 'canopy_cover', 'canopy_height',
+                  'canopy_base_height', 'canopy_bulk_density', 'slope', 'aspect'):
+        np.testing.assert_array_equal(spread.landscape[field], regular.landscape[field])
+    for field in WEATHER_KEYS:
+        np.testing.assert_array_equal(spread.weather[field], regular.weather[field])
+
+
+def test_spread_only_cli_build_load_and_ignite(tmp_path):
+    from src.world.cli import main as cli_main
+    from src.world.world import World
+    path = make_inputs(tmp_path / 'inputs', spread_only=True)
+    output = tmp_path / 'scenario'
+    assert cli_main(['build', '--inputs', str(path), '--out', str(output)]) == 0
+    scenario = load_scenario(output)
+    assert scenario.provenance['purpose'] == 'spread_only'
+    assert scenario.provenance['asset_exposure_status'] == 'not_modeled'
+    assert scenario.resources == []
+    assert scenario.roads == {'nodes': [], 'edges': []}
+
+    valid = np.argwhere(scenario.landscape['valid'])
+    row, col = valid[len(valid)//2]
+    a, _, c, _, e, f = scenario.transform
+    from pyproj import Transformer
+    lon, lat = Transformer.from_crs(5070, 4326, always_xy=True).transform(
+        c+(col+.5)*a, f+(row+.5)*e)
+    world = World(scenario, seed=7)
+    world.ignite(lon, lat)
+    assert world.observe()['fire']['burned'][row, col]
+
+
+@pytest.mark.parametrize('mutation,match', [
+    (lambda m: m.update(resources=[{'unit_id': 'u1'}]), 'resources'),
+    (lambda m: m.update(roads={'source': 'roads'}), 'roads'),
+    (lambda m: m['landscape'].update(asset_value={
+        'source': 'land', 'band': 7, 'units': 'value', 'scale': 1, 'offset': 0}), 'asset_value'),
+    (lambda m: m['provenance'].update(suppression={'source': 'synthetic'}), 'suppression'),
+    (lambda m: m['provenance'].update(purpose='regular'), 'purpose'),
+    (lambda m: m['provenance'].update(asset_exposure_status='modeled'), 'asset_exposure_status'),
+])
+def test_spread_only_contradictory_inputs_rejected_before_output(tmp_path, mutation, match):
+    path = make_inputs(tmp_path / 'inputs', spread_only=True)
+    _change(path, mutation)
+    with pytest.raises(ValueError, match=match):
+        build(path, tmp_path / 'scenario')
+    assert not (tmp_path / 'scenario').exists()
+
+
+def test_unknown_purpose_rejected_before_output(tmp_path):
+    path = make_inputs(tmp_path / 'inputs')
+    _change(path, lambda m: m.update(purpose='dispatch'))
+    with pytest.raises(ValueError, match='unknown build purpose'):
+        build(path, tmp_path / 'scenario')
+    assert not (tmp_path / 'scenario').exists()
+
+
+@pytest.mark.parametrize('mutation,match', [
+    (lambda m: m['landscape'].pop('asset_value'), 'asset_value'),
+    (lambda m: m.update(roads=None), 'roads'),
+    (lambda m: m['provenance'].update(purpose='spread_only'), 'provenance.purpose'),
+    (lambda m: m['provenance'].update(asset_exposure_status='not_modeled'), 'asset exposure'),
+])
+def test_regular_build_rejects_absent_or_reserved_inputs(tmp_path, mutation, match):
+    path = make_inputs(tmp_path / 'inputs')
+    _change(path, mutation)
+    with pytest.raises(ValueError, match=match):
+        build(path, tmp_path / 'scenario')
+    assert not (tmp_path / 'scenario').exists()
+
+
+def test_assigned_half_hour_weather_uses_time_utc_and_keeps_native_time_external(tmp_path):
+    path = make_inputs(tmp_path / 'inputs', spread_only=True, assigned_offset_s=1800)
+    scenario = build(path, tmp_path / 'scenario')
+    valid = scenario.landscape['valid']
+    assert scenario.provenance['weather_intervals'][0]['start_utc'] == '2025-01-07T18:30:00Z'
+    assert not np.allclose(scenario.weather['wind_speed_m_s'][0][valid],
+                           scenario.weather['wind_speed_m_s'][1][valid])
+    assert not np.allclose(scenario.weather['temperature_c'][0][valid],
+                           scenario.weather['temperature_c'][1][valid])
+
+    with np.load(path.parent / 'weather.npz', allow_pickle=False) as archive:
+        data = {key: archive[key] for key in archive.files}
+    assert 'native_time_utc' in data
+    data['native_time_utc'] = np.asarray(['2020-01-01T00:00:00Z'] * len(data['native_time_utc']))
+    np.savez_compressed(path.parent / 'weather.npz', **data)
+    _change(path, lambda m: m['sources']['wx'].update(
+        sha256=hashlib.sha256((path.parent / 'weather.npz').read_bytes()).hexdigest()))
+    rebuilt = build(path, tmp_path / 'native-time-scenario')
+    assert rebuilt.provenance['weather_intervals'][0]['start_utc'] == '2025-01-07T18:30:00Z'
+
+    data['time_utc'] = data['native_time_utc']
+    np.savez_compressed(path.parent / 'weather.npz', **data)
+    _change(path, lambda m: m['sources']['wx'].update(
+        sha256=hashlib.sha256((path.parent / 'weather.npz').read_bytes()).hexdigest()))
+    with pytest.raises(ValueError, match='time_utc'):
+        build(path, tmp_path / 'native-time-error-scenario')
+    assert not (tmp_path / 'native-time-error-scenario').exists()
+
+
+@pytest.mark.parametrize('spread_only', [False, True])
+def test_nonobject_provenance_rejected_before_output(tmp_path, spread_only):
+    path = make_inputs(tmp_path / 'inputs', spread_only=spread_only)
+    _change(path, lambda m: m.update(provenance=[
+        ['purpose', 'spread_only'],
+        ['asset_exposure_status', 'not_modeled'],
+    ]))
+    with pytest.raises(ValueError, match='provenance must be an object'):
+        build(path, tmp_path / 'scenario')
+    assert not (tmp_path / 'scenario').exists()
+
+
+def test_hindcast_requires_3000m_buffer(tmp_path):
+    path = make_inputs(tmp_path / 'inputs')
+    _change(path, lambda m: m.update(mode='hindcast', buffer_m=120))
+    with pytest.raises(ValueError, match='3000 m landscape buffer'):
+        build(path, tmp_path / 'scenario')
+
+@pytest.mark.parametrize('bbox', [[10, 10, 10, 10], [10, 10, 11], 'not-a-box'])
+def test_hindcast_malformed_bbox_rejected_before_output(tmp_path, bbox):
+    path = make_inputs(tmp_path / 'inputs')
+    _change(path, lambda m: m.update(mode='hindcast', buffer_m=3000, bbox_wgs84=bbox))
+    with pytest.raises(ValueError, match='bbox_wgs84'):
+        build(path, tmp_path / 'scenario')
+    assert not (tmp_path / 'scenario').exists()
